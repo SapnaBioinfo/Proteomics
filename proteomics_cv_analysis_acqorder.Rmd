@@ -1,0 +1,838 @@
+---
+title: "DigiMed Proteomics — CV Analysis with Acquisition-Order Plate Numbering"
+author: "Sapna Sharma"
+date: "`r format(Sys.time(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+    code_folding: show
+    number_sections: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo       = TRUE,
+  warning    = FALSE,
+  message    = FALSE,
+  fig.width  = 10,
+  fig.height = 6,
+  dpi        = 150,
+  out.width  = "100%"
+)
+```
+
+```{r libraries, message=FALSE, warning=FALSE}
+library(readxl)
+library(data.table)   # fast CSV read/write
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(slider)
+library(purrr)
+library(knitr)
+library(kableExtra)
+library(lubridate)    # datetime parsing
+```
+
+---
+
+# Overview
+
+This report repeats the **Overall CV vs Moving-window (Rolling) CV** analysis
+from the original pipeline, but replaces the original `Omicera__Plate_Number`
+with a **new plate number derived from acquisition order** (`Plate_AcqOrder`).
+
+**Why re-number plates by acquisition order?**
+
+| Issue | Solution |
+|---|---|
+| Original plate numbers are arbitrary labels | Acquisition-order numbers reflect the true temporal sequence of measurements |
+| Rolling CV on arbitrary order may miss real drift | Rolling CV on acquisition order correctly captures drift as it happens in time |
+| Gaps or non-sequential original numbers confuse window calculations | Sequential 1-N numbering ensures each window spans exactly the intended time interval |
+
+**Pipeline additions vs original:**
+
+1. Parse `Omicera__AcquisitionDateTime` → sort plates by first acquisition time  
+2. Assign `Plate_AcqOrder` (1 = earliest, N = latest)  
+3. All downstream analysis uses `Plate_AcqOrder` instead of `Omicera__Plate_Number`  
+4. Comparison table: original plate order vs acquisition order  
+
+---
+
+# Data Load & Acquisition-Order Plate Numbering
+
+```{r load_data}
+# ── Load raw data ──────────────────────────────────────────────────────────
+DigiMed1 <- read_excel("DigiMed_Omicera_LFQ_wide-format_sample-wise_no-NA-rows_no-REVs_with-REFs_with-Verwl.-and-Phenot._v2_20260529.xlsx")
+
+cat("=== DigiMed1 Full Dataset ===\n")
+cat("Dimensions:", dim(DigiMed1), "\n")
+cat("\nCohort breakdown:\n")
+print(table(DigiMed1$Cohort))
+```
+
+```{r assign_acq_order}
+# ── Parse acquisition datetime ─────────────────────────────────────────────
+# Column Omicera__AcquisitionDateTime format: "2022-04-26T23:01:49.523+02:00"
+# We parse it with lubridate to correctly handle the timezone offset.
+
+DigiMed1 <- DigiMed1 %>%
+  mutate(
+    AcqDateTime_parsed = ymd_hms(Omicera__AcquisitionDateTime, tz = "UTC")
+  )
+
+# ── Compute earliest acquisition time per original plate ──────────────────
+plate_acq_map <- DigiMed1 %>%
+  filter(!is.na(Omicera__Plate_Number), !is.na(AcqDateTime_parsed)) %>%
+  group_by(Omicera__Plate_Number) %>%
+  summarise(
+    first_acq_time = min(AcqDateTime_parsed, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(first_acq_time) %>%
+  mutate(Plate_AcqOrder = row_number())   # 1 = first plate acquired
+
+cat("=== Acquisition-Order Plate Mapping ===\n")
+cat("Total plates mapped:", nrow(plate_acq_map), "\n\n")
+print(
+  plate_acq_map %>%
+    mutate(first_acq_time = format(first_acq_time, "%Y-%m-%d %H:%M")) %>%
+    select(Omicera__Plate_Number, first_acq_time, Plate_AcqOrder),
+  n = Inf
+)
+```
+
+```{r merge_acqorder}
+# ── Merge Plate_AcqOrder back into main dataset ────────────────────────────
+DigiMed1 <- DigiMed1 %>%
+  left_join(
+    plate_acq_map %>% select(Omicera__Plate_Number, Plate_AcqOrder),
+    by = "Omicera__Plate_Number"
+  )
+
+cat("Plate_AcqOrder range:",
+    min(DigiMed1$Plate_AcqOrder, na.rm = TRUE), "to",
+    max(DigiMed1$Plate_AcqOrder, na.rm = TRUE), "\n")
+cat("Rows with NA Plate_AcqOrder:",
+    sum(is.na(DigiMed1$Plate_AcqOrder)), "\n")
+```
+
+> **Reading this plot:** Points on the diagonal mean the plate was acquired in
+> the same order as its label. Points above the diagonal were acquired earlier
+> than their label implies; points below were acquired later. Red labels flag
+> the most discordant plates — these would cause the rolling CV window to span
+> the *wrong* time interval if original plate numbers were used.
+
+---
+```{r - plot plate acqorder and omicera_plate_number} 
+library(dplyr)
+library(ggplot2)
+library(ggrepel)  # avoids overlapping labels; install.packages("ggrepel") if needed
+
+plate_map <- DigiMed_full %>%
+  distinct(Omicera__Plate_Number, Plate_AcqOrder) %>%
+  arrange(Plate_AcqOrder) %>%
+  mutate(label_num = Plate_AcqOrder + 4)  # shifts displayed numbering to start at 5
+
+ggplot(plate_map, aes(x = Omicera__Plate_Number, y = Plate_AcqOrder)) +
+  geom_point(size = 2.5, color = "#1C7293") +
+  geom_text_repel(aes(label = label_num), size = 3, color = "grey30") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey60") +
+  labs(
+    title = "Nominal plate number vs. actual acquisition order",
+    subtitle = "Point labels are a shifted numbering, starting at 5",
+    x = "Omicera Plate Number (nominal ID)",
+    y = "Plate_AcqOrder (actual run sequence)"
+  ) +
+  theme_minimal()
+```
+# Data Preparation
+
+## Build REF Dataset (using Plate_AcqOrder)
+
+```{r build_ref_data}
+# ── Identify protein columns ───────────────────────────────────────────────
+protein_cols_ref <- colnames(DigiMed1)[
+  startsWith(colnames(DigiMed1), "sp_") |
+  startsWith(colnames(DigiMed1), "tr_")
+]
+
+cat("Protein columns (sp__):", sum(startsWith(colnames(DigiMed1), "sp")), "\n")
+cat("Protein columns (tr__):", sum(startsWith(colnames(DigiMed1), "tr")), "\n")
+cat("Total protein columns :", length(protein_cols_ref), "\n")
+
+# ── Filter to REF cohort ───────────────────────────────────────────────────
+# Key change: include Plate_AcqOrder alongside original plate number
+proteomics_ref <- DigiMed1 %>%
+  filter(Cohort == "REF") %>%
+  select(
+    Omicera__Plate_Number,
+    Plate_AcqOrder,
+    Omicera__Plate_Position,
+    all_of(protein_cols_ref)
+  ) %>%
+  mutate(across(all_of(protein_cols_ref), as.numeric)) %>%
+  arrange(Plate_AcqOrder, Omicera__Plate_Position)   # ← sort by acq order
+
+cat("\n=== REF Dataset ===\n")
+cat("Rows (REF samples)  :", nrow(proteomics_ref), "\n")
+cat("Plates (original)   :", n_distinct(proteomics_ref$Omicera__Plate_Number), "\n")
+cat("Plates (acq order)  :", n_distinct(proteomics_ref$Plate_AcqOrder), "\n")
+cat("Protein columns     :", length(protein_cols_ref), "\n")
+
+cat("\nREF samples — plate positions:\n")
+print(table(proteomics_ref$Omicera__Plate_Position))
+```
+
+## Check Incomplete Plates
+
+```{r check_incomplete_plates}
+# ── Plates with fewer than 5 REF positions ─────────────────────────────────
+ref_positions     <- c(1, 2, 12, 85, 96)
+incomplete_plates <- proteomics_ref %>%
+  count(Plate_AcqOrder, Omicera__Plate_Number) %>%
+  filter(n < length(ref_positions))
+
+cat("Plates with missing reference positions:\n")
+if (nrow(incomplete_plates) == 0) {
+  cat("✔ All plates have all", length(ref_positions), "reference positions\n")
+} else {
+  print(incomplete_plates)
+  cat("\n⚠ These plates are kept as-is (CV calculated from available refs)\n")
+}
+```
+
+---
+
+# Overall CV Analysis
+
+## Calculate Overall CV
+
+```{r overall_cv}
+# ── Overall CV across all REF samples ─────────────────────────────────────
+# Formula: CV = (SD / Mean) × 100
+# Uses all REF rows; captures technical + any residual plate-to-plate noise.
+
+prot_mat <- proteomics_ref %>%
+  select(all_of(protein_cols_ref)) %>%
+  mutate(across(everything(), as.numeric))
+
+cv_values <- sapply(prot_mat, function(x) {
+  m <- mean(x, na.rm = TRUE)
+  s <- sd(x, na.rm = TRUE)
+  if (is.na(m) || m == 0) return(NA_real_)
+  round((s / m) * 100, 2)
+})
+
+CV <- data.frame(
+  Protein = names(cv_values),
+  CV      = as.numeric(cv_values)
+)
+
+cat("=== Overall CV Summary (REF cohort) ===\n")
+print(summary(CV$CV))
+cat("\nProteins with NA CV:", sum(is.na(CV$CV)), "\n")
+```
+
+## Proteins Retained at Each Threshold
+
+```{r overall_cv_thresholds}
+thresholds    <- c(20, 25, 30, 35, 40, 45, 50, 60)
+total_proteins <- nrow(CV)
+
+cv_summary_overall <- data.frame(
+  CV_threshold = thresholds,
+  n_proteins   = sapply(thresholds, function(t)
+    sum(!is.na(CV$CV) & CV$CV <= t)),
+  pct_retained = sapply(thresholds, function(t)
+    round(sum(!is.na(CV$CV) & CV$CV <= t) / total_proteins * 100, 1))
+)
+
+cv_summary_overall %>%
+  kable(
+    caption   = "Overall CV: Proteins Retained at Each Threshold",
+    col.names = c("CV Threshold (%)", "N Proteins", "% Retained")
+  ) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE)
+```
+
+## Overall CV Plot
+
+```{r overall_cv_plot, fig.cap="Number of proteins retained at each overall CV threshold (REF cohort)."}
+avg_cv_overall <- round(mean(CV$CV, na.rm = TRUE), 2)
+
+ggplot(cv_summary_overall, aes(x = CV_threshold, y = n_proteins)) +
+  geom_vline(xintercept = c(20, 30), linetype = "dashed",
+             color = "grey60", linewidth = 0.4) +
+  geom_area(fill = "#B2182B", alpha = 0.12) +
+  geom_line(color = "#B2182B", linewidth = 1.2) +
+  geom_point(color = "#B2182B", size = 4, shape = 21,
+             fill = "white", stroke = 2) +
+  geom_text(aes(label = n_proteins),
+            vjust = -1.2, size = 3.5, fontface = "bold", color = "#B2182B") +
+  geom_text(aes(label = paste0("(", pct_retained, "%)")),
+            vjust = 2.5, size = 3.0, color = "grey40") +
+  scale_x_continuous(breaks = thresholds) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0.1, 0.2)),
+    sec.axis = sec_axis(~ . / total_proteins * 100,
+                        name   = "% Proteins Retained",
+                        labels = function(x) paste0(x, "%"))
+  ) +
+  labs(
+    title    = "Proteins Retained Across Overall CV Thresholds",
+    subtitle = paste0(
+      "REF cohort (all samples)  |  ",
+      "Total proteins = ", total_proteins, "  |  ",
+      "Avg CV = ", avg_cv_overall, "%"
+    ),
+    x       = "CV Threshold (%)",
+    y       = "Number of Proteins",
+    caption = "CV = (SD / Mean) × 100"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title         = element_text(face = "bold", size = 13),
+    plot.subtitle      = element_text(color = "grey40", size = 9),
+    axis.title         = element_text(face = "bold"),
+    axis.title.y.right = element_text(color = "grey40", face = "bold"),
+    panel.grid.minor   = element_blank()
+  )
+```
+
+---
+
+# Plate-wise CV Analysis (Acquisition Order)
+
+## Calculate Plate-wise CV
+
+```{r platewise_cv}
+# ── Plate-wise CV using Plate_AcqOrder ────────────────────────────────────
+# Groups by acquisition-order plate number. Each group = one physical run.
+
+CV_platewise <- proteomics_ref %>%
+  select(-Omicera__Plate_Position, -Omicera__Plate_Number) %>%
+  group_by(Plate_AcqOrder) %>%
+  summarise(
+    n_samples = n(),
+    across(
+      all_of(protein_cols_ref),
+      ~ {
+          m <- mean(.x, na.rm = TRUE)
+          s <- sd(.x, na.rm = TRUE)
+          if (is.na(m) || m == 0) NA_real_
+          else round((s / m) * 100, 2)
+        },
+      .names = "CV_{.col}"
+    ),
+    .groups = "drop"
+  )
+
+CV_platewise_long <- CV_platewise %>%
+  pivot_longer(
+    cols      = starts_with("CV_"),
+    names_to  = "Protein",
+    values_to = "CV"
+  ) %>%
+  mutate(Protein = sub("^CV_", "", Protein))
+```
+
+## Plate-wise CV Summary
+
+```{r platewise_summary}
+plate_summary <- CV_platewise_long %>%
+  group_by(Plate_AcqOrder, n_samples) %>%
+  summarise(
+    mean_CV       = round(mean(CV, na.rm = TRUE), 2),
+    median_CV     = round(median(CV, na.rm = TRUE), 2),
+    n_proteins_NA = sum(is.na(CV)),
+    .groups       = "drop"
+  )
+
+cat("=== Plate-wise CV Summary (Acquisition Order) ===\n")
+cat("Plates above 20% threshold:",
+    sum(plate_summary$mean_CV > 20), "/", nrow(plate_summary), "\n")
+cat("Highest CV plate: AcqOrder",
+    plate_summary$Plate_AcqOrder[which.max(plate_summary$mean_CV)],
+    "(", max(plate_summary$mean_CV), "%)\n")
+cat("Lowest CV plate: AcqOrder",
+    plate_summary$Plate_AcqOrder[which.min(plate_summary$mean_CV)],
+    "(", min(plate_summary$mean_CV), "%)\n")
+```
+
+## Plate-wise CV Plot
+
+```{r platewise_cv_plot, fig.width=16, fig.height=6, fig.cap="Mean CV per plate in acquisition order. X-axis now represents true temporal sequence of measurements."}
+avg_cv_plate <- round(mean(plate_summary$mean_CV, na.rm = TRUE), 2)
+
+ggplot(plate_summary,
+       aes(x = Plate_AcqOrder, y = mean_CV)) +
+  geom_col(fill = "#2166AC", alpha = 0.8, width = 0.7) +
+  geom_text(aes(label = paste0(mean_CV, "%")),
+            vjust = 1.5, size = 2.2, fontface = "bold", color = "white") +
+  geom_text(aes(label = paste0("n=", n_samples), y = 0.4),
+            vjust = 0, size = 2.0, color = "white") +
+  geom_hline(yintercept = 20, linetype = "dashed",
+             color = "red", linewidth = 0.7) +
+  annotate("text", x = Inf, y = 21.5, label = "CV = 20%",
+           hjust = 1.1, color = "red", size = 3.0, fontface = "bold") +
+  geom_hline(yintercept = avg_cv_plate, linetype = "dashed",
+             color = "#FF8C00", linewidth = 0.7) +
+  annotate("text", x = Inf, y = avg_cv_plate + 1.5,
+           label = paste0("Avg CV = ", avg_cv_plate, "%"),
+           hjust = 1.1, color = "#FF8C00", size = 3.0, fontface = "bold") +
+  scale_x_continuous(breaks = plate_summary$Plate_AcqOrder) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.08))) +
+  labs(
+    title    = "Mean Plate-wise CV Across Proteins (Acquisition Order)",
+    subtitle = paste0(
+      "X-axis = acquisition order (1 = first run)  |  ",
+      "Red dashed = 20% threshold  |  ",
+      "Orange dashed = average CV (", avg_cv_plate, "%)  |  n = samples per plate"
+    ),
+    x       = "Plate Acquisition Order",
+    y       = "Mean CV (%)",
+    caption = "CV = (SD / Mean) × 100  |  Plates sorted by first acquisition timestamp"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    plot.title         = element_text(face = "bold", size = 13),
+    plot.subtitle      = element_text(color = "grey40", size = 9),
+    axis.text.x        = element_text(angle = 0, hjust = 0.5, size = 7),
+    axis.title         = element_text(face = "bold"),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor   = element_blank()
+  )
+```
+
+---
+
+# Rolling CV Analysis (REF Cohort, Acquisition Order)
+
+## Rationale
+
+> **Why rolling CV on acquisition order?**
+>
+> - **REF cohort** = same pooled QC sample repeated on every plate
+> - **5 positions per plate** (1, 2, 12, 85, 96) → true technical replicates
+> - **Plates sorted by acquisition datetime** → window reflects actual time elapsed
+> - Rolling CV on plate means captures gradual **instrument drift** in the true
+>   order it occurred — not the arbitrary order of plate labels
+> - Result: more interpretable drift detection; windows never accidentally
+>   straddle a temporal gap caused by out-of-order label numbering
+
+## Compute Plate Means (Acquisition Order)
+
+```{r plate_means}
+# ── Collapse 5 REF positions → 1 mean per plate, in acquisition order ─────
+plate_means <- proteomics_ref %>%
+  arrange(Plate_AcqOrder) %>%
+  group_by(Plate_AcqOrder, Omicera__Plate_Number) %>%
+  summarise(
+    n_ref_samples = n(),
+    across(all_of(protein_cols_ref), ~ mean(.x, na.rm = TRUE)),
+    .groups = "drop"
+  ) %>%
+  arrange(Plate_AcqOrder)   # guarantee temporal order for slider
+
+cat("Plates            :", nrow(plate_means), "\n")
+cat("REF samples/plate :\n")
+print(table(plate_means$n_ref_samples))
+```
+
+## Rolling CV Calculation
+
+```{r rolling_cv_calculation}
+# ── Sliding window CV (window = 3 plates, acquisition order) ───────────────
+# Window covers 3 *consecutively acquired* plates.
+# Each step shifts the window by 1 plate forward in acquisition time.
+
+window_size <- 3
+
+rolling_CV <- plate_means %>%
+  arrange(Plate_AcqOrder) %>%
+  mutate(
+    plate_window = slide_chr(
+      Plate_AcqOrder,
+      ~ paste(.x, collapse = ","),
+      .before   = window_size - 1,
+      .complete = TRUE
+    ),
+    across(
+      all_of(protein_cols_ref),
+      ~ slide_dbl(
+          .x        = .x,
+          .f        = function(x) {
+            x <- x[!is.na(x)]
+            if (length(x) < 2) return(NA_real_)
+            round((sd(x) / mean(x)) * 100, 2)
+          },
+          .before   = window_size - 1,
+          .complete = TRUE
+        ),
+      .names = "rolling_CV_{.col}"
+    )
+  ) %>%
+  filter(!is.na(plate_window)) %>%
+  select(Plate_AcqOrder, Omicera__Plate_Number, plate_window,
+         n_ref_samples, starts_with("rolling_CV_"))
+
+cat("Rolling windows  :", nrow(rolling_CV), "\n")
+cat("Proteins tracked :", sum(startsWith(colnames(rolling_CV), "rolling_CV_")), "\n")
+cat("\nFirst 5 windows (acquisition order):\n")
+print(rolling_CV %>% select(Plate_AcqOrder, Omicera__Plate_Number,
+                             plate_window, n_ref_samples))
+```
+
+## Median Rolling CV Per Protein
+
+```{r median_rolling_cv}
+# ── Summarise rolling CV per protein ──────────────────────────────────────
+cv_cols <- colnames(rolling_CV)[startsWith(colnames(rolling_CV), "rolling_CV_")]
+
+protein_rolling_cv <- data.frame(
+  Protein      = sub("^rolling_CV_", "", cv_cols),
+  median_CV    = sapply(cv_cols, function(p)
+    round(median(rolling_CV[[p]], na.rm = TRUE), 2)),
+  mean_CV      = sapply(cv_cols, function(p)
+    round(mean(rolling_CV[[p]],   na.rm = TRUE), 2)),
+  max_CV       = sapply(cv_cols, function(p)
+    round(max(rolling_CV[[p]],    na.rm = TRUE), 2)),
+  n_windows_NA = sapply(cv_cols, function(p)
+    sum(is.na(rolling_CV[[p]])))
+) %>%
+  arrange(median_CV)
+
+cat("=== Median Rolling CV Distribution (Acquisition Order) ===\n")
+print(summary(protein_rolling_cv[, c("median_CV", "mean_CV", "max_CV")]))
+```
+
+## Threshold Exploration
+
+```{r rolling_cv_thresholds}
+thresholds_rolling   <- c(10, 15, 20, 25, 30, 35, 40, 45, 50)
+total_proteins_ref   <- nrow(protein_rolling_cv)
+
+threshold_summary_rolling <- data.frame(
+  CV_threshold = thresholds_rolling,
+  n_proteins   = sapply(thresholds_rolling, function(t)
+    sum(protein_rolling_cv$median_CV <= t, na.rm = TRUE)),
+  pct_retained = sapply(thresholds_rolling, function(t)
+    round(sum(protein_rolling_cv$median_CV <= t, na.rm = TRUE) /
+            total_proteins_ref * 100, 1))
+)
+
+threshold_summary_rolling %>%
+  kable(
+    caption   = "Rolling CV (REF, Acquisition Order, window=3): Proteins Retained",
+    col.names = c("Median Rolling CV Threshold (%)", "N Proteins", "% Retained")
+  ) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE) %>%
+  row_spec(which(threshold_summary_rolling$CV_threshold %in% c(20, 30)),
+           bold = TRUE, background = "#EBF5FB")
+```
+
+## Rolling CV Threshold Plot
+
+```{r rolling_cv_threshold_plot, fig.cap="Proteins retained at each median rolling CV threshold — REF cohort, plates in acquisition order, window = 3 plates."}
+ggplot(threshold_summary_rolling,
+       aes(x = CV_threshold, y = n_proteins)) +
+  geom_vline(xintercept = c(20, 30), linetype = "dashed",
+             color = "grey60", linewidth = 0.4) +
+  geom_area(fill = "#2166AC", alpha = 0.12) +
+  geom_line(color = "#2166AC", linewidth = 1.2) +
+  geom_point(color = "#2166AC", size = 4, shape = 21,
+             fill = "white", stroke = 2) +
+  geom_text(aes(label = n_proteins),
+            vjust = -1.2, size = 3.5, fontface = "bold", color = "#2166AC") +
+  geom_text(aes(label = paste0("(", pct_retained, "%)")),
+            vjust = 2.5, size = 3.0, color = "grey40") +
+  scale_x_continuous(breaks = thresholds_rolling) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0.1, 0.2)),
+    sec.axis = sec_axis(~ . / total_proteins_ref * 100,
+                        name   = "% Proteins Retained",
+                        labels = function(x) paste0(x, "%"))
+  ) +
+  labs(
+    title    = "Proteins Retained Across Median Rolling CV Thresholds",
+    subtitle = paste0(
+      "REF cohort  |  Plate means  |  ",
+      "Rolling window = ", window_size, " plates (acquisition order)  |  ",
+      "Total proteins = ", total_proteins_ref
+    ),
+    x       = "Median Rolling CV Threshold (%)",
+    y       = "Number of Proteins",
+    caption = "CV = (SD/Mean)×100 on plate means  |  Plates ordered by acquisition datetime"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title         = element_text(face = "bold", size = 13),
+    plot.subtitle      = element_text(color = "grey40", size = 9),
+    axis.title         = element_text(face = "bold"),
+    axis.title.y.right = element_text(color = "grey40", face = "bold"),
+    panel.grid.minor   = element_blank()
+  )
+```
+
+## CV Distribution
+
+```{r cv_distribution_plot, fig.cap="Distribution of median rolling CV per protein (acquisition-order window). Vertical lines mark common cutoff thresholds."}
+ggplot(protein_rolling_cv, aes(x = median_CV)) +
+  geom_histogram(bins = 50, fill = "#2166AC",
+                 alpha = 0.7, color = "white") +
+  geom_vline(xintercept = c(20, 25, 30),
+             linetype   = "dashed",
+             color      = c("red", "orange", "darkgreen"),
+             linewidth  = 0.8) +
+  annotate("text", x = 20, y = Inf, label = "20%", hjust = -0.2,
+           vjust = 1.5, color = "red",       size = 3.5, fontface = "bold") +
+  annotate("text", x = 25, y = Inf, label = "25%", hjust = -0.2,
+           vjust = 1.5, color = "orange",    size = 3.5, fontface = "bold") +
+  annotate("text", x = 30, y = Inf, label = "30%", hjust = -0.2,
+           vjust = 1.5, color = "darkgreen", size = 3.5, fontface = "bold") +
+  labs(
+    title    = "Distribution of Median Rolling CV Across Proteins",
+    subtitle = paste0(
+      "REF cohort  |  Plate means  |  Window = ", window_size,
+      " plates (acquisition order)  |  n = ", total_proteins_ref, " proteins"
+    ),
+    x       = "Median Rolling CV (%)",
+    y       = "Number of Proteins",
+    caption = "Dashed lines at 20% (red), 25% (orange), 30% (green)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title       = element_text(face = "bold", size = 13),
+    plot.subtitle    = element_text(color = "grey40", size = 10),
+    axis.title       = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+```
+
+## Rolling CV Heatmap Across Windows
+
+```{r rolling_cv_heatmap, fig.width=14, fig.height=5, fig.cap="Per-window mean rolling CV across all proteins. Helps identify acquisition batches with elevated variability."}
+# ── Window-level CV summary ────────────────────────────────────────────────
+rolling_CV_long <- rolling_CV %>%
+  pivot_longer(
+    cols      = starts_with("rolling_CV_"),
+    names_to  = "Protein",
+    values_to = "CV"
+  ) %>%
+  mutate(Protein = sub("^rolling_CV_", "", Protein))
+
+window_summary <- rolling_CV_long %>%
+  group_by(Plate_AcqOrder, plate_window) %>%
+  summarise(
+    mean_CV   = round(mean(CV, na.rm = TRUE), 2),
+    median_CV = round(median(CV, na.rm = TRUE), 2),
+    .groups   = "drop"
+  )
+
+ggplot(window_summary,
+       aes(x = Plate_AcqOrder, y = 1, fill = mean_CV)) +
+  geom_tile(height = 0.8, color = "white", linewidth = 0.3) +
+  geom_text(aes(label = round(mean_CV, 1),angle = 90),
+            size = 2.8, color = "white", fontface = "bold") +
+  scale_fill_gradient2(
+    low      = "#2166AC",
+    mid      = "#F7F7F7",
+    high     = "#B2182B",
+    midpoint = median(window_summary$mean_CV, na.rm = TRUE),
+    name     = "Mean CV (%)"
+  ) +
+  scale_x_continuous(breaks = window_summary$Plate_AcqOrder) +
+  scale_y_continuous(breaks = NULL) +
+  labs(
+    title    = "Rolling Window Mean CV Across Acquisition Order",
+    subtitle = paste0(
+      "Each tile = window of ", window_size,
+      " consecutive plates (acquisition order)  |  ",
+      "Blue = low CV (stable)  |  Red = high CV (drift)"
+    ),
+    x       = "Last Plate in Window (Acquisition Order)",
+    y       = NULL,
+    caption = "Window centred on last plate in group"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title       = element_text(face = "bold", size = 13),
+    plot.subtitle    = element_text(color = "grey40", size = 9),
+    axis.title.x     = element_text(face = "bold"),
+    axis.text.x      = element_text(angle = 45, hjust = 1, vjust = 1),
+    panel.grid       = element_blank(),
+    legend.position  = "right"
+  )
+```
+
+---
+
+# Overall CV vs Rolling CV Comparison
+
+```{r cv_comparison}
+# ── Side-by-side comparison ────────────────────────────────────────────────
+comparison_df <- data.frame(
+  CV_threshold = thresholds,
+  overall_CV_n = sapply(thresholds, function(t)
+    sum(!is.na(CV$CV) & CV$CV <= t)),
+  rolling_CV_n = sapply(thresholds, function(t)
+    sum(protein_rolling_cv$median_CV <= t, na.rm = TRUE))
+) %>%
+  mutate(
+    overall_pct = round(overall_CV_n / total_proteins     * 100, 1),
+    rolling_pct = round(rolling_CV_n / total_proteins_ref * 100, 1),
+    gain        = rolling_CV_n - overall_CV_n
+  )
+
+comparison_df %>%
+  kable(
+    caption   = "Overall CV vs Median Rolling CV (Acquisition Order): Proteins Retained",
+    col.names = c("Threshold (%)", "Overall CV (n)", "Rolling CV (n)",
+                  "Overall (%)", "Rolling (%)", "Gain (n)")
+  ) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE) %>%
+  column_spec(6, bold = TRUE, color = "darkgreen")
+```
+
+```{r comparison_plot, fig.cap="Overall CV vs rolling CV (acquisition-order plates) protein retention. Rolling CV retains substantially more proteins at all thresholds."}
+comparison_long <- comparison_df %>%
+  select(CV_threshold, overall_CV_n, rolling_CV_n) %>%
+  pivot_longer(
+    cols      = c(overall_CV_n, rolling_CV_n),
+    names_to  = "method",
+    values_to = "n_proteins"
+  ) %>%
+  mutate(method = recode(method,
+    "overall_CV_n" = "Overall CV (all REF samples)",
+    "rolling_CV_n" = "Rolling CV (REF, acq-order, window=3)"))
+
+ggplot(comparison_long,
+       aes(x = CV_threshold, y = n_proteins,
+           color = method, group = method)) +
+  geom_vline(xintercept = c(20, 30), linetype = "dashed",
+             color = "grey70", linewidth = 0.4) +
+  geom_area(aes(fill = method), alpha = 0.08, position = "identity") +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 3.5, shape = 21, aes(fill = method),
+             color = "white", stroke = 0) +
+  geom_text(
+    data = comparison_long %>%
+      filter(method == "Rolling CV (REF, acq-order, window=3)"),
+    aes(label = n_proteins), vjust = -1.2,
+    size = 3.2, fontface = "bold"
+  ) +
+  geom_text(
+    data = comparison_long %>%
+      filter(method == "Overall CV (all REF samples)"),
+    aes(label = n_proteins), vjust = 2.2, size = 3.0
+  ) +
+  scale_color_manual(values = c(
+    "Overall CV (all REF samples)"          = "#B2182B",
+    "Rolling CV (REF, acq-order, window=3)" = "#2166AC"
+  )) +
+  scale_fill_manual(values = c(
+    "Overall CV (all REF samples)"          = "#B2182B",
+    "Rolling CV (REF, acq-order, window=3)" = "#2166AC"
+  )) +
+  scale_x_continuous(breaks = thresholds) +
+  scale_y_continuous(expand = expansion(mult = c(0.1, 0.2))) +
+  labs(
+    title    = "Protein Retention: Overall CV vs Median Rolling CV",
+    subtitle = "Plates in acquisition order — rolling CV correctly tracks temporal instrument drift",
+    x        = "CV Threshold (%)",
+    y        = "Number of Proteins",
+    color    = NULL, fill = NULL,
+    caption  = "Values above = Rolling CV count  |  Values below = Overall CV count"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title       = element_text(face = "bold", size = 13),
+    plot.subtitle    = element_text(color = "grey40", size = 10),
+    axis.title       = element_text(face = "bold"),
+    legend.position  = "top",
+    panel.grid.minor = element_blank()
+  )
+```
+
+---
+
+# Final Protein Selection
+
+```{r final_selection}
+# ── Select proteins based on chosen rolling CV threshold ───────────────────
+selected_threshold <- 25   # ← UPDATE after reviewing plots above
+
+selected_proteins <- protein_rolling_cv %>%
+  filter(median_CV <= selected_threshold) %>%
+  arrange(median_CV)
+
+cat("=== Final Protein Selection (Acquisition-Order Rolling CV) ===\n")
+cat("Selected threshold : CV ≤", selected_threshold, "%\n")
+cat("Proteins retained  :", nrow(selected_proteins), "\n")
+cat("Proteins excluded  :", total_proteins_ref - nrow(selected_proteins), "\n")
+cat("% retained         :",
+    round(nrow(selected_proteins) / total_proteins_ref * 100, 1), "%\n")
+
+cat("\nTop 10 most stable proteins (lowest median CV):\n")
+selected_proteins %>%
+  head(10) %>%
+  select(Protein, median_CV, mean_CV, max_CV) %>%
+  kable(
+    caption   = paste0("Top 10 Most Stable Proteins (Median Rolling CV ≤ ",
+                       selected_threshold, "%)"),
+    col.names = c("Protein", "Median CV (%)", "Mean CV (%)", "Max CV (%)")
+  ) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE)
+```
+
+```{r save_outputs}
+# ── Save outputs ───────────────────────────────────────────────────────────
+dir.create("res_sh", showWarnings = FALSE)
+
+# Full rolling CV table with acquisition-order metadata
+write.csv(
+  protein_rolling_cv,
+  "res_sh/protein_median_rolling_cv_REF_acqorder.csv",
+  row.names = FALSE
+)
+
+# Plate acquisition mapping (original → acq order)
+write.csv(
+  plate_acq_map %>%
+    mutate(first_acq_time = as.character(first_acq_time)),
+  "res_sh/plate_acq_order_map.csv",
+  row.names = FALSE
+)
+
+# Selected proteins at chosen threshold
+write.csv(
+  selected_proteins,
+  paste0("res_sh/selected_proteins_rollingCV_acqorder_",
+         selected_threshold, "pct.csv"),
+  row.names = FALSE
+)
+
+cat("Saved:\n")
+cat(" → protein_median_rolling_cv_REF_acqorder.csv\n")
+cat(" → plate_acq_order_map.csv\n")
+cat(" → selected_proteins_rollingCV_acqorder_", selected_threshold, "pct.csv\n",
+    sep = "")
+```
+
+---
+
+# Session Info
+
+```{r session_info}
+sessionInfo()
+```
